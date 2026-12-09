@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/metatube-community/metatube-sdk-go/model"
 	"github.com/metatube-community/metatube-sdk-go/provider/internal/testkit"
 )
 
@@ -50,6 +51,8 @@ func TestFANZA_GetMovieInfoByURL(t *testing.T) {
 			"https://www.dmm.co.jp/digital/videoa/-/detail/=/cid=ipvr00231/",
 			"https://www.dmm.co.jp/mono/anime/-/detail/=/cid=196glod0323t/",
 			"https://www.dmm.co.jp/digital/videoc/-/detail/=/cid=fuyu079/",
+			"https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=h_237nact224/",
+			"https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=tkmida942/",
 		},
 			testkit.FieldsNotEmpty("preview_images", "actors", "genres"),
 			testkit.FieldsNotEmptyAny("maker", "label", "series"),
@@ -125,6 +128,19 @@ func TestFANZA_SearchMovie(t *testing.T) {
 	})
 }
 
+func TestSortMovieSearchResults(t *testing.T) {
+	results := []*model.MovieSearchResult{ // as returned by the site for NACT-224
+		{ID: "h_237nact224tkt", Homepage: "https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=h_237nact224tkt/"},
+		{ID: "h_237nact224tk", Homepage: "https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=h_237nact224tk/"},
+		{ID: "h_237nact224", Homepage: "https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=h_237nact224/"},
+		{ID: "h_237nact224bod", Homepage: "https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=h_237nact224bod/"},
+		{ID: "h_237nact00224", Homepage: "https://video.dmm.co.jp/av/content/?id=h_237nact00224"},
+	}
+	(&FANZA{}).sortMovieSearchResults("nact00224#", results)
+	assert.Equal(t, "h_237nact00224", results[0].ID)
+	assert.Equal(t, "h_237nact224", results[1].ID)
+}
+
 func TestFANZA_GetMovieReviewsByURL(t *testing.T) {
 	testkit.Test(t, New, []string{
 		"https://www.dmm.co.jp/digital/videoa/-/detail/=/cid=dass00256/",
@@ -190,6 +206,22 @@ func TestPreviewSrc(t *testing.T) {
 		{
 			"https://pics.dmm.co.jp/digital/video/pppd00990/pppd00990-23.jpg",
 			"https://pics.dmm.co.jp/digital/video/pppd00990/pppd00990jp-23.jpg",
+		},
+		{ // Only the first match is replaced, like JS String.replace.
+			"https://pics.dmm.co.jp/digital/video/ts-pppd00990/pppd00990ts-1.jpg",
+			"https://pics.dmm.co.jp/digital/video/tl-pppd00990/pppd00990ts-1.jpg",
+		},
+		{ // Resized awsimgsrc images map back to the original image.
+			"https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/pppd00990/pppd00990pl.jpg?w=147&h=200&f=webp&t=margin",
+			"https://pics.dmm.co.jp/digital/video/pppd00990/pppd00990pl.jpg",
+		},
+		{
+			"https://awsimgsrc.dmm.co.jp/dig/digital/video/pppd00990/pppd00990ps.jpg?w=147",
+			"https://awsimgsrc.dmm.co.jp/dig/digital/video/pppd00990/pppd00990ps.jpg",
+		},
+		{ // awsimgsrc images without a query take the usual path.
+			"https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/pppd00990/pppd00990ps.jpg",
+			"https://awsimgsrc.dmm.co.jp/pics_dig/digital/video/pppd00990/pppd00990pl.jpg",
 		},
 	} {
 		assert.Equal(t, unit.want, PreviewSrc(unit.src))

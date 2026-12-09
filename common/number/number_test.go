@@ -187,6 +187,23 @@ func TestTrim(t *testing.T) {
 		{"MIDV-111_X1080X.mp4", "MIDV-111"},
 		{"MIDV-111-C_X1080X.mp4", "MIDV-111"},
 		{"hhd800.com@MIDV-111-C_X1080X.mp4", "MIDV-111"},
+		{"hhd800.com@lucy00021_4Ks", "lucy00021"},
+		{"hhd800.com@midv00574hhb_60fps", "midv00574"},
+		{"hhd800.com@1ftav00001hhb2_60fps", "1ftav00001"},
+		{"hhd800.com@midv00905hhb1", "midv00905"},
+		{"hhd800.com@1fcdss00072hhb2", "1fcdss00072"},
+		{"hhd800.com@jums00150hhb", "jums00150"},
+		// AI mosaic-restoration suffixes (e.g. Jasna's LTX model).
+		{"ABP-030-LTX", "ABP-030"},
+		{"ABP-030-ltx", "ABP-030"},
+		{"ABP-030_LTX.mp4", "ABP-030"},
+		{"ABP-030-LTX.mkv", "ABP-030"},
+		{"ABP-030-LTX-LTX", "ABP-030"},
+		{"SSIS-329-LTX-C.mp4", "SSIS-329"},
+		{"hhd800.com@SSIS-329-LTX-4K.mp4", "SSIS-329"},
+		{"FC2-PPV-123456-LTX.mp4", "FC2-123456"},
+		{"ABP-030-BasicVSR++", "ABP-030"},
+		{"LTX-030", "LTX-030"}, // prefix must be kept.
 	} {
 		assert.Equal(t, unit.want, Trim(unit.orig), unit.orig)
 	}
@@ -291,6 +308,6 @@ func TestRequireFaceDetection(t *testing.T) {
 		{"LAFBD-41", false},
 		{"PRED-314", false},
 	} {
-		assert.Equal(t, unit.want, RequireFaceDetection(unit.orig), unit.orig)
+		assert.Equal(t, unit.want, RequiresFaceDetection(unit.orig), unit.orig)
 	}
 }

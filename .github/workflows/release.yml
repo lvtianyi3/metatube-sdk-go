@@ -1,49 +1,139 @@
-name: Publish Go Releases
-
-concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+name: Release
 
 on:
-  push:
-    tags:
-      - '*'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump"
+        required: true
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      commit:
+        description: "Commit SHA"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build
+  version:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@v4
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Setup Go
-        uses: actions/setup-go@v5
+      - name: Install semver
+        run: npm install --no-save semver
+
+      - name: Generate version
+        id: version
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const semver = require('semver');
+            const { bump, commit } = context.payload.inputs;
+            const git = async (...args) => (await exec.getExecOutput('git', args, { silent: true })).stdout.trim();
+            const isAncestor = async (a, b) =>
+              (await exec.exec('git', ['merge-base', '--is-ancestor', a, b], { ignoreReturnCode: true, silent: true }))
+              === 0;
+
+            const ref = commit?.trim() || 'origin/main';
+            const sha = await git('rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`)
+              .catch(() => '');
+            if (!sha) {
+              return core.setFailed(`Unknown commit: ${ref}`);
+            }
+            if (!(await isAncestor(sha, 'origin/main'))) {
+              return core.setFailed(`${sha} is not on main`);
+            }
+
+            const latest = semver.maxSatisfying((await git('tag', '--list', 'v*')).split('\n'), '*');
+            if (!latest) {
+              return core.setFailed('No vX.Y.Z tag found');
+            }
+            if (!(await isAncestor(latest, sha))) {
+              return core.setFailed(`${sha} is older than ${latest}`);
+            }
+            const log = await git('log', '--reverse', '--format=%s', `${latest}..${sha}`);
+            if (!log) {
+              return core.setFailed(`${sha} has no new commits after ${latest}`);
+            }
+
+            const tag = `v${semver.inc(latest, bump)}`;
+            core.setOutput('tag', tag);
+            core.setOutput('sha', sha);
+            await core.summary
+              .addTable([
+                ['Version', `${latest} → ${tag}`],
+                ['Commit', sha],
+              ])
+              .addHeading('Changes', 3)
+              .addList(log.split('\n'))
+              .write();
+
+  release:
+    needs: version
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      SHA: ${{ needs.version.outputs.sha }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           check-latest: true
-          go-version-file: 'go.mod'
-
-      - name: Cache go module
-        uses: actions/cache@v4
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+          go-version: stable
 
       - name: Build
-        if: startsWith(github.ref, 'refs/tags/')
-        run: make releases
+        run: make -j"$(nproc)" releases BUILD_VERSION="${TAG#v}"
 
-      - name: Upload Releases
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Generate release notes
+        id: notes
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
         with:
-          body: _Auto Released by Actions_
+          args: --unreleased --tag ${{ env.TAG }}
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Upload release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          body_path: ${{ steps.notes.outputs.changelog }}
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ env.SHA }}
           files: build/*
-          draft: false
-          prerelease: false
-          repository: metatube-community/metatube-server-releases
-          token: ${{ secrets.ORG_PAT }}
+
+  docker:
+    needs:
+      - version
+      - release
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}

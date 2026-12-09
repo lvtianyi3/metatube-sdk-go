@@ -26,10 +26,11 @@ import (
 	"github.com/metatube-community/metatube-sdk-go/common/js"
 	"github.com/metatube-community/metatube-sdk-go/common/number"
 	"github.com/metatube-community/metatube-sdk-go/common/parser"
+	"github.com/metatube-community/metatube-sdk-go/common/rsc"
 	"github.com/metatube-community/metatube-sdk-go/model"
 	"github.com/metatube-community/metatube-sdk-go/provider"
 	"github.com/metatube-community/metatube-sdk-go/provider/fanza/internal/graphql"
-	"github.com/metatube-community/metatube-sdk-go/provider/fanza/internal/searchparse"
+	"github.com/metatube-community/metatube-sdk-go/provider/fanza/internal/search"
 	"github.com/metatube-community/metatube-sdk-go/provider/internal/imcmp"
 	"github.com/metatube-community/metatube-sdk-go/provider/internal/scraper"
 )
@@ -141,7 +142,7 @@ func (fz *FANZA) ParseMovieIDFromURL(rawURL string) (id string, err error) {
 	if err != nil {
 		return
 	}
-	if IsDigitalVideoURL(homepage.String()) {
+	if IsVideoURL(homepage.String()) {
 		id = fz.NormalizeMovieID(
 			homepage.Query().Get("id"))
 	} else if sub := regexp.
@@ -153,7 +154,7 @@ func (fz *FANZA) ParseMovieIDFromURL(rawURL string) (id string, err error) {
 }
 
 func (fz *FANZA) GetMovieInfoByURL(rawURL string) (*model.MovieInfo, error) {
-	if IsDigitalVideoURL(rawURL) {
+	if IsVideoURL(rawURL) {
 		return fz.getDigitalMovieInfoByURL(rawURL)
 	}
 	return fz.getMonoMovieInfoByURL(rawURL)
@@ -256,8 +257,7 @@ func (fz *FANZA) getDigitalMovieInfoByURL(rawURL string) (*model.MovieInfo, erro
 }
 
 func (fz *FANZA) getMonoMovieInfoByURL(rawURL string) (info *model.MovieInfo, err error) {
-	id, err := fz.ParseMovieIDFromURL(rawURL)
-	if err != nil {
+	if _, err = fz.ParseMovieIDFromURL(rawURL); err != nil {
 		return
 	}
 
@@ -283,13 +283,23 @@ func (fz *FANZA) getMonoMovieInfoByURL(rawURL string) (info *model.MovieInfo, er
 	})
 
 	// Thumb
-	c.OnXML(fmt.Sprintf(`//*[@id="package-src-%s"]`, id), func(e *colly.XMLElement) {
-		info.ThumbURL = e.Request.AbsoluteURL(e.Attr("src"))
+	c.OnXML(`//*[@id="sample-image-block"]//a[@name="package-image"]/img`, func(e *colly.XMLElement) {
+		if src := e.Attr("data-lazy"); src != "" { // `src` is a placeholder gif
+			info.ThumbURL = e.Request.AbsoluteURL(src)
+		}
 	})
 
 	// Cover
-	c.OnXML(fmt.Sprintf(`//*[@id="%s"]`, id), func(e *colly.XMLElement) {
-		info.CoverURL = e.Request.AbsoluteURL(PreviewSrc(e.Attr("href")))
+	c.OnXML(`//*[@id="fn-sampleImage-imagebox"]/img`, func(e *colly.XMLElement) {
+		info.CoverURL = e.Request.AbsoluteURL(e.Attr("src"))
+	})
+
+	// Cover (fallback)
+	c.OnXML(`//img[starts-with(@id, "package-src-")]`, func(e *colly.XMLElement) {
+		if info.CoverURL != "" {
+			return // ignore if not empty.
+		}
+		info.CoverURL = e.Request.AbsoluteURL(e.Attr("src"))
 	})
 
 	// Fields
@@ -403,33 +413,12 @@ func (fz *FANZA) getMonoMovieInfoByURL(rawURL string) (info *model.MovieInfo, er
 		info.Summary = e.Attr("content")
 	})
 
-	// Thumb (fallback)
-	c.OnXML(`//*[@id="sample-video"]//img`, func(e *colly.XMLElement) {
-		if info.ThumbURL != "" {
-			return // ignore if not empty.
-		}
-		if !strings.HasPrefix(e.Attr("id"), "package-src") {
-			return // probably not our img.
-		}
-		info.ThumbURL = e.Request.AbsoluteURL(e.Attr("src"))
-	})
-
-	// Cover (fallback)
-	c.OnXML(`//*[@id="sample-video"]//a[@name="package-image"]`, func(e *colly.XMLElement) {
+	// Cover (fallback again)
+	c.OnXML(`//meta[@property="og:image"]`, func(e *colly.XMLElement) {
 		if info.CoverURL != "" {
 			return // ignore if not empty.
 		}
-		if href := e.Attr("href"); strings.HasSuffix(href, ".jpg") {
-			info.CoverURL = e.Request.AbsoluteURL(href)
-		}
-	})
-
-	// Thumb (fallback again)
-	c.OnXML(`//meta[@property="og:image"]`, func(e *colly.XMLElement) {
-		if info.ThumbURL != "" {
-			return // ignore if not empty.
-		}
-		info.ThumbURL = e.Request.AbsoluteURL(e.Attr("content"))
+		info.CoverURL = e.Request.AbsoluteURL(e.Attr("content"))
 	})
 
 	// Preview Video (DVD)
@@ -602,18 +591,26 @@ func (fz *FANZA) searchMovieNext(keyword string) (results []*model.MovieSearchRe
 	}()
 
 	c := fz.ClonedCollector()
-	p := searchparse.NewSearchPageParser()
 
-	c.OnXML("//script", func(e *colly.XMLElement) {
-		_ = p.LoadJSCode(e.Text)
+	resp := &search.ResponseWrapper{}
+	c.OnResponse(func(r *colly.Response) {
+		if isRegionError(r) {
+			err = ErrRegionNotAvailable
+			return
+		}
+		var payload string
+		if payload, err = rsc.ExtractNextPayload(r.Body); err != nil {
+			return
+		}
+		if err = rsc.FindObject(payload, resp); errors.Is(err, rsc.ErrNotFound) {
+			err = provider.ErrInfoNotFound
+		}
 	})
 
-	if err = c.Visit(fmt.Sprintf(searchURL, url.QueryEscape(keyword))); err != nil {
-		return
+	if vErr := c.Visit(fmt.Sprintf(searchURL, url.QueryEscape(keyword))); vErr != nil {
+		err = vErr
 	}
-
-	resp := &searchparse.ResponseWrapper{}
-	if err = p.Parse(resp); err != nil {
+	if err != nil {
 		return
 	}
 
@@ -720,16 +717,15 @@ func (fz *FANZA) sortMovieSearchResults(keyword string, results []*model.MovieSe
 		b := r.ReplaceAllString(results[j].ID, "${1}${2}")
 		if a == b {
 			// prefer digital results.
-			return strings.Contains(results[i].Homepage, "/digital/") ||
-				!strings.Contains(results[j].Homepage, "/digital/")
+			return IsDigitalURL(results[i].Homepage) && !IsDigitalURL(results[j].Homepage)
 		}
-		return comparer.Compare(a, x) >= comparer.Compare(b, x)
+		return comparer.Compare(a, x) > comparer.Compare(b, x)
 	})
 }
 
 func (fz *FANZA) GetMovieReviewsByID(id string) (reviews []*model.MovieReviewDetail, err error) {
 	for _, homepage := range fz.getHomepagesByID(id) {
-		if reviews, err = fz.GetMovieReviewsByURL(homepage); err == nil && len(reviews) > 0 {
+		if reviews, err = fz.GetMovieReviewsByURL(homepage); errors.Is(err, ErrRegionNotAvailable) || err == nil && len(reviews) > 0 {
 			return
 		}
 	}
@@ -737,7 +733,7 @@ func (fz *FANZA) GetMovieReviewsByID(id string) (reviews []*model.MovieReviewDet
 }
 
 func (fz *FANZA) GetMovieReviewsByURL(rawURL string) (reviews []*model.MovieReviewDetail, err error) {
-	if IsDigitalVideoURL(rawURL) {
+	if IsVideoURL(rawURL) {
 		return fz.getDigitalMovieReviewsByURL(rawURL)
 	}
 	return fz.getMonoMovieReviewsByURL(rawURL)
@@ -807,11 +803,18 @@ func (fz *FANZA) getMonoMovieReviewsByURL(rawURL string) (reviews []*model.Movie
 		})
 	})
 
-	if err = c.Visit(rawURL); err != nil {
+	c.OnScraped(func(r *colly.Response) {
+		if isRegionError(r) {
+			err = ErrRegionNotAvailable
+		}
+	})
+
+	if vErr := c.Visit(rawURL); vErr != nil {
 		var urlErr *url.Error
-		if errors.As(err, &urlErr) && errors.Is(urlErr.Err, errRequireNewHandler) {
+		if errors.As(vErr, &urlErr) && errors.Is(urlErr.Err, errRequireNewHandler) {
 			return fz.getDigitalMovieReviewsByURL(urlErr.URL)
 		}
+		err = vErr
 	}
 	return
 }
@@ -985,8 +988,14 @@ func (fz *FANZA) digitalRedirectFunc(req *http.Request, _ []*http.Request) error
 	return nil
 }
 
-func IsDigitalVideoURL(url string) bool {
+// IsVideoURL reports whether url is on the video.dmm.co.jp site.
+func IsVideoURL(url string) bool {
 	return strings.HasPrefix(url, videoURL)
+}
+
+// IsDigitalURL reports whether url is a digital product.
+func IsDigitalURL(url string) bool {
+	return IsVideoURL(url) || strings.HasPrefix(url, baseDigitalURL)
 }
 
 // ParseNumber parses FANZA-formatted id to general ID.
@@ -998,41 +1007,64 @@ func ParseNumber(s string) string {
 	return s
 }
 
-// PreviewSrc maximize the preview image.
+// PreviewSrc maximizes the preview image.
 // Ref: https://digstatic.dmm.com/js/digital/preview_jquery.js#652
 // JS Code:
-// // 画像パスの正規化
-// function preview_src(src)
 //
+//	// 画像パスの正規化
+//	function preview_src(src)
 //	{
-//		  if (src.match(/(p[a-z]\.)jpg/)) {
-//			  return src.replace(RegExp.$1, 'pl.');
-//		  } else if (src.match(/consumer_game/)) {
-//			  return src.replace('js-','-');
-//		  } else if (src.match(/js\-([0-9]+)\.jpg$/)) {
-//			  return src.replace('js-','jp-');
-//		  } else if (src.match(/ts\-([0-9]+)\.jpg$/)) {
-//			  return src.replace('ts-','tl-');
-//		  } else if (src.match(/(\-[0-9]+\.)jpg$/)) {
-//			  return src.replace(RegExp.$1, 'jp' + RegExp.$1);
-//		  } else {
-//			  return src.replace('-','jp-');
-//		  }
+//	    // awsimgsrcのリサイズ画像をサムネ画像に使っている場合は元画像をモーダル表示する
+//	    var isAwsImageHost = src.includes('awsimgsrc.dmm.co.jp');
+//	    var parts = src.split('?');
+//	    var hasQuery = parts.length > 1;
+//	    if (isAwsImageHost && hasQuery) {
+//	        // awsimgsrc.dmm.co.jp/pics_dig/ 以下の画像URLを pics.dmm.co.jp/ に置換する
+//	        if (parts[0].indexOf('awsimgsrc.dmm.co.jp/pics_dig/') !== -1) {
+//	            var replaced = parts[0].replace(/https?:\/\/awsimgsrc\.dmm\.co\.jp\/pics_dig\//, 'https://pics.dmm.co.jp/');
+//	            parts[0] = replaced;
+//	        }
+//	        return parts[0];
+//	    }
+//	    if (src.match(/(p[a-z]\.)jpg/)) {
+//	        return src.replace(RegExp.$1, 'pl.');
+//	    } else if (src.match(/consumer_game/)) {
+//	        return src.replace('js-','-');
+//	    } else if (src.match(/js\-([0-9]+)\.jpg$/)) {
+//	        return src.replace('js-','jp-');
+//	    } else if (src.match(/ts\-([0-9]+)\.jpg$/)) {
+//	        return src.replace('ts-','tl-');
+//	    } else if (src.match(/(\-[0-9]+\.)jpg$/)) {
+//	        return src.replace(RegExp.$1, 'jp' + RegExp.$1);
+//	    } else {
+//	        return src.replace('-','jp-');
+//	    }
 //	}
 func PreviewSrc(s string) string {
-	if re := regexp.MustCompile(`(p[a-z]\.)jpg`); re.MatchString(s) {
-		return re.ReplaceAllString(s, "pl.jpg")
-	} else if re = regexp.MustCompile(`consumer_game`); re.MatchString(s) {
-		return strings.ReplaceAll(s, "js-", "-")
-	} else if re = regexp.MustCompile(`js-(\d+)\.jpg$`); re.MatchString(s) {
-		return strings.ReplaceAll(s, "js-", "jp-")
-	} else if re = regexp.MustCompile(`ts-(\d+)\.jpg$`); re.MatchString(s) {
-		return strings.ReplaceAll(s, "ts-", "tl-")
-	} else if re = regexp.MustCompile(`(-\d+\.)jpg$`); re.MatchString(s) {
-		return re.ReplaceAllString(s, "jp${1}jpg")
-	} else {
-		return strings.ReplaceAll(s, "-", "jp-")
+	isAwsImageHost := strings.Contains(s, "awsimgsrc.dmm.co.jp")
+	parts := strings.Split(s, "?")
+	hasQuery := len(parts) > 1
+	if isAwsImageHost && hasQuery {
+		if strings.Contains(parts[0], "awsimgsrc.dmm.co.jp/pics_dig/") {
+			// JS replaces only the first match, but a URL has at most one.
+			replaced := regexp.MustCompile(`https?://awsimgsrc\.dmm\.co\.jp/pics_dig/`).
+				ReplaceAllString(parts[0], "https://pics.dmm.co.jp/")
+			parts[0] = replaced
+		}
+		return parts[0]
 	}
+	if m := regexp.MustCompile(`(p[a-z]\.)jpg`).FindStringSubmatch(s); m != nil {
+		return strings.Replace(s, m[1], "pl.", 1)
+	} else if strings.Contains(s, "consumer_game") {
+		return strings.Replace(s, "js-", "-", 1)
+	} else if regexp.MustCompile(`js-\d+\.jpg$`).MatchString(s) {
+		return strings.Replace(s, "js-", "jp-", 1)
+	} else if regexp.MustCompile(`ts-\d+\.jpg$`).MatchString(s) {
+		return strings.Replace(s, "ts-", "tl-", 1)
+	} else if m := regexp.MustCompile(`(-\d+\.)jpg$`).FindStringSubmatch(s); m != nil {
+		return strings.Replace(s, m[1], "jp"+m[1], 1)
+	}
+	return strings.Replace(s, "-", "jp-", 1)
 }
 
 func init() {

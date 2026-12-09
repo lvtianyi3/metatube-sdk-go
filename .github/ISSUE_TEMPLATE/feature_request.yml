@@ -11,12 +11,6 @@ body:
       required: true
 
   - type: textarea
-    id: related
-    attributes:
-      label: Is this feature related to a specific bug?
-      description: Please include a bug references if yes.
-
-  - type: textarea
     id: solution
     attributes:
       label: Do you have a specific solution in mind?
