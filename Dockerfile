@@ -9,7 +9,7 @@ COPY . /src
 ARG TARGETOS TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    GOOS=$TARGETOS GOARCH=$TARGETARCH make server BUILD_TAGS=experimental
+    GOOS=$TARGETOS GOARCH=$TARGETARCH make server
 
 FROM alpine:latest
 
